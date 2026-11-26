@@ -572,8 +572,8 @@ function render(){
 }
 
 /* ============ 下載推薦結果為 PNG 圖片 ============
-   使用 html-to-image 函式庫,對現代 CSS(含 CSS 變數、linear-gradient)支援較好
-   固定寬度 1520px,高度依內容自動撐開,手機和電腦取得的圖片版型一致 */
+   使用 iframe 做擷取(iframe 有獨立的 viewport,vw 單位會按 1520 計算),
+   這樣不管當前裝置是手機或電腦,下載的圖片都用「電腦版」佈局,版型一致 */
 const CAPTURE_W = 1520;
 
 function downloadResult(btn, r){
@@ -588,72 +588,85 @@ function downloadResult(btn, r){
   btn.disabled = true;
   btn.textContent = '處理中…';
 
-  // 擷取前強制切成淺色模式,確保下載的圖片不管當下是深淺色都是乾淨的淺色版
-  const root = document.documentElement;
-  const origTheme = root.dataset.theme;
-  root.dataset.theme = 'light';
-
-  // 建立一個移到畫面外的固定寬度容器,把推薦卡片 clone 進去。
-  // 這樣不管當前裝置是手機或電腦,都會用相同的 1520px 寬度佈局擷取。
-  // 高度不設,讓內容自然撐開,避免被裁切或大量留白。
-  const wrapper = document.createElement('div');
-  wrapper.style.cssText = `
+  // 建立隱藏的 iframe,給它 1520px 寬的獨立 viewport
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText = `
     position:fixed;left:-99999px;top:0;
-    width:${CAPTURE_W}px;
-    padding:0;margin:0;background:#ffffff;
-    z-index:-1;pointer-events:none;
+    width:${CAPTURE_W}px;height:100vh;
+    border:0;visibility:hidden;pointer-events:none;
   `;
-  const clone = card.cloneNode(true);
-  // 移除 clone 內的下載按鈕,擷取時不會拍到自己
-  const cloneBtn = clone.querySelector('.download-btn');
-  if(cloneBtn) cloneBtn.remove();
-  // clone 撐滿寬度,關掉入場動畫避免擷取到透明狀態
-  clone.style.cssText = `width:100%;margin:0;box-sizing:border-box;animation:none;`;
-  wrapper.appendChild(clone);
-  document.body.appendChild(wrapper);
+  document.body.appendChild(iframe);
 
-  // 等瀏覽器完成佈局後再擷取
+  const cleanup = () => {
+    iframe.remove();
+    btn.textContent = origText;
+    btn.disabled = false;
+  };
+
   requestAnimationFrame(() => setTimeout(() => {
-    // 讀出內容撐開後的實際高度,給 htmlToImage 用
-    const captureH = wrapper.offsetHeight;
+    try{
+      const idoc = iframe.contentDocument || iframe.contentWindow.document;
+      // 把原頁面的所有 <style> 標籤複製進 iframe,CSS 變數與樣式才會正確解析
+      const styles = Array.from(document.querySelectorAll('style')).map(s => s.outerHTML).join('');
+      // iframe 的 <html> 強制 data-theme="light",確保輸出永遠是乾淨的淺色版
+      idoc.open();
+      idoc.write(`<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light">
+<head><meta charset="UTF-8">${styles}</head>
+<body style="margin:0;background:#ffffff;"></body></html>`);
+      idoc.close();
 
-    htmlToImage.toPng(wrapper, {
-      width: CAPTURE_W,
-      height: captureH,
-      pixelRatio: 1,
-      backgroundColor: '#ffffff',
-      cacheBust: true,
-    }).then(dataUrl => {
-      const now = new Date();
-      const ts = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}`;
-      const t = TIERS[r.lvl];
-      const side = state.pref==='desk' ? 'desk' : 'laptop';
-      const modelName = (t && t[side] && t[side].n) ? t[side].n.replace(/[^\w\u4e00-\u9fa5]+/g,'_') : 'Mac推薦';
-      const filename = `Mac推薦_${modelName}_${ts}.png`;
+      // 把 card clone 進 iframe,移除下載按鈕、關掉動畫
+      const cardClone = card.cloneNode(true);
+      const btnInClone = cardClone.querySelector('.download-btn');
+      if(btnInClone) btnInClone.remove();
+      cardClone.style.animation = 'none';
+      idoc.body.appendChild(cardClone);
 
-      const a = document.createElement('a');
-      a.href = dataUrl; a.download = filename;
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      // 等字型載入 + 佈局完成
+      const whenReady = (idoc.fonts && idoc.fonts.ready) ? idoc.fonts.ready : Promise.resolve();
+      whenReady.then(() => setTimeout(() => {
+        const target = idoc.getElementById('mainCard');
+        if(!target){ cleanup(); return; }
+        const captureH = target.offsetHeight;
 
-      try{
-        gtag('event', 'download_image', {
-          Store: STORE_ID,
-          recommended: modelName,
-          level: r.lvl,
-          image_height: captureH,
-        });
-      }catch(e){}
-    }).catch(err => {
-      console.error('下載失敗:', err);
-      alert('下載失敗,建議改用瀏覽器內建截圖功能(Mac:Cmd+Shift+4,iPhone:側鍵+音量上鍵)');
-    }).finally(() => {
-      wrapper.remove();
-      if(origTheme) root.dataset.theme = origTheme;
-      else delete root.dataset.theme;
-      btn.textContent = origText;
-      btn.disabled = false;
-    });
-  }, 80));
+        htmlToImage.toPng(target, {
+          width: CAPTURE_W,
+          height: captureH,
+          pixelRatio: 1,
+          backgroundColor: '#ffffff',
+          cacheBust: true,
+        }).then(dataUrl => {
+          const now = new Date();
+          const ts = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}`;
+          const t = TIERS[r.lvl];
+          const side = state.pref==='desk' ? 'desk' : 'laptop';
+          const modelName = (t && t[side] && t[side].n) ? t[side].n.replace(/[^\w\u4e00-\u9fa5]+/g,'_') : 'Mac推薦';
+          const filename = `Mac推薦_${modelName}_${ts}.png`;
+
+          const a = document.createElement('a');
+          a.href = dataUrl; a.download = filename;
+          document.body.appendChild(a); a.click(); document.body.removeChild(a);
+
+          try{
+            gtag('event', 'download_image', {
+              Store: STORE_ID,
+              recommended: modelName,
+              level: r.lvl,
+              image_height: captureH,
+            });
+          }catch(e){}
+        }).catch(err => {
+          console.error('下載失敗:', err);
+          alert('下載失敗,建議改用瀏覽器內建截圖功能(Mac:Cmd+Shift+4,iPhone:側鍵+音量上鍵)');
+        }).finally(cleanup);
+      }, 120));
+    } catch(err){
+      console.error('建立擷取環境失敗:', err);
+      alert('下載失敗,請重試');
+      cleanup();
+    }
+  }, 50));
 }
 
 paintConfirm();
